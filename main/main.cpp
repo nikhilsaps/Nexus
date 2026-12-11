@@ -6,6 +6,7 @@
 #include <driver/gpio.h>
 #include <esp_adc/adc_oneshot.h>
 #include <driver/temperature_sensor.h>
+#include <driver/ledc.h>
 #include <nvs_flash.h>
 #include <nvs.h>
 #include <esp_log.h>
@@ -28,6 +29,11 @@
 #include "blespam.h"
 #include "karma.h"
 #include "ir_tx.h"
+#include "oled.h"
+#include "tof.h"
+#include "mpu.h"
+#include "tbot_link.h"
+#include <math.h>
 
 // ---------- Palette (cyberdeck terminal) ----------
 static M5GFX display;
@@ -191,7 +197,7 @@ struct Menu {
 
 // ---------- App views ----------
 enum AppView { VIEW_MENU, VIEW_MSG, VIEW_KB, VIEW_MOUSE, VIEW_PAD, VIEW_FILES,
-                VIEW_FILEACT, VIEW_TEXTIN, VIEW_CONFIRM, VIEW_DUCK, VIEW_DUCKRUN, VIEW_WIFISCAN, VIEW_WIFISTAT, VIEW_HOTSPOT, VIEW_CAPPICK, VIEW_CAPTIVE, VIEW_SNIFF, VIEW_STAPICK, VIEW_DEAUTH, VIEW_BLESPAM, VIEW_BEACON, VIEW_KARMA, VIEW_IR };
+                VIEW_FILEACT, VIEW_TEXTIN, VIEW_CONFIRM, VIEW_DUCK, VIEW_DUCKRUN, VIEW_WIFISCAN, VIEW_WIFISTAT, VIEW_HOTSPOT, VIEW_CAPPICK, VIEW_CAPTIVE, VIEW_SNIFF, VIEW_STAPICK, VIEW_DEAUTH, VIEW_BLESPAM, VIEW_BEACON, VIEW_KARMA, VIEW_IR, VIEW_SERVO, VIEW_OLED, VIEW_TOF, VIEW_MPU, VIEW_TBOT, VIEW_READER };
 static AppView g_view = VIEW_MENU;
 static Menu* g_anim_menu = NULL;
 static TickType_t g_anim_start = 0;
@@ -220,7 +226,10 @@ static esp_err_t g_pm_result = ESP_OK;
 static void apply_power() {
   esp_pm_config_t cfg = {};
   cfg.max_freq_mhz = 240;
-  cfg.min_freq_mhz = g_power_save ? 80 : 240;
+  // DFS DISABLED: dropping the CPU below max while the BLE controller holds
+  // a PM lock trips an esp_pm spinlock assert (crash on entering Control).
+  // Light sleep is already off, so a flat 240 MHz makes PM a no-op here.
+  cfg.min_freq_mhz = 240;  // was: g_power_save ? 80 : 240
   cfg.light_sleep_enable = false;  // preserve USB and keyboard wake behavior
   g_pm_result = esp_pm_configure(&cfg);
 }
@@ -514,6 +523,20 @@ static void act_temp_rate() {
 }
 
 // ---------- Actions ----------
+// ---------- Reader (auto-scroll remote for comics/webtoons) ----------
+// Drives the connected host's scroll so long vertical reads advance hands-
+// free. WHEEL mode = mouse wheel (browsers, webtoon apps, RecyclerView-based
+// readers like Mihon); KEY mode = taps Down/Up arrow (readers that page on
+// arrow keys). Works over whichever transport g_xport selects (BLE or USB).
+static bool g_rd_auto     = false;  // hands-free scrolling active
+static int  g_rd_mode     = 0;      // 0 = WHEEL, 1 = KEY (arrow taps)
+static int  g_rd_speed_i  = 3;      // index into RD_PERIOD (higher = faster)
+static float g_rd_acc     = 0;      // fractional scroll accumulator (notches)
+static bool g_rd_key_held = false;  // a KEY-mode arrow is down, release next tick
+// notches per 16ms tick (~62.5Hz): spread evenly => smooth. idx3 ~= 12/s.
+static const float RD_RATE[8]    = { 0.04f, 0.08f, 0.13f, 0.20f, 0.30f, 0.45f, 0.65f, 1.00f };
+static const char* RD_SPDNAME[8] = { "1","2","3","4","5","6","7","8" };
+
 static void show_msg(const char* t, const char* b) { g_msg_title = t; g_msg_body = b; g_view = VIEW_MSG; g_ui_dirty = true; }
 static void act_ble_kb()  { g_xport = XPORT_BLE; reset_screen(); g_view = VIEW_KB; }
 static void act_ble_ms()  { g_xport = XPORT_BLE; reset_screen(); g_view = VIEW_MOUSE; }
@@ -521,6 +544,8 @@ static void act_ble_gp()  { g_xport = XPORT_BLE; reset_screen(); g_view = VIEW_P
 static void act_usb_kb()  { g_xport = XPORT_USB; reset_screen(); g_view = VIEW_KB; }
 static void act_usb_ms()  { g_xport = XPORT_USB; reset_screen(); g_view = VIEW_MOUSE; }
 static void act_usb_gp()  { g_xport = XPORT_USB; reset_screen(); g_view = VIEW_PAD; }
+static void act_ble_reader() { g_xport = XPORT_BLE; reset_screen(); g_rd_auto = false; g_rd_key_held = false; g_view = VIEW_READER; g_ui_dirty = true; }
+static void act_usb_reader() { g_xport = XPORT_USB; reset_screen(); g_rd_auto = false; g_rd_key_held = false; g_view = VIEW_READER; g_ui_dirty = true; }
 
 static void duck_open(Xport xp);   // defined below (mount SD + start radio + list /duck)
 static void act_ble_duck() { duck_open(XPORT_BLE); }
@@ -785,13 +810,187 @@ static void act_ls_gateway() {
   wifi_scan_now();
 }
 
+// ---------- Servo test (SG90 on Grove G1 / GPIO1, LEDC PWM) ----------
+// Dev/hardware bringup screen. Drives one hobby servo off the Grove port: 50 Hz
+// pulse, 0.5-2.5 ms mapped to 0-180 deg. Power the servo from a SEPARATE 5V
+// supply (shared GND); the Grove 5V rail browns the board out under stall.
+#define SERVO_GPIO     GPIO_NUM_1
+#define SERVO_TIMER    LEDC_TIMER_1
+#define SERVO_CH       LEDC_CHANNEL_2
+#define SERVO_RESBITS  LEDC_TIMER_14_BIT
+#define SERVO_MAXDUTY  16384          // 2^14, full 20 ms period
+
+#define SERVO_US_MIN   400          // clamp: safe pulse floor
+#define SERVO_US_MAX   2600         // clamp: safe pulse ceiling
+
+static bool  g_servo_attached = false;
+static int   g_servo_screen   = 0;    // 0 calibrate (us), 1 roll (sweep)
+// --- calibrate screen ---
+static int   g_servo_us       = 1500; // live pulse width in microseconds
+static const int g_servo_steps[] = { 1, 5, 10, 50, 100 };
+static int   g_servo_stepi    = 2;    // index into g_servo_steps (default 10us)
+// --- roll screen ---
+static int   g_servo_roll     = 0;    // 0 sweep, 1 wiggle, 2 ends-snap
+static int   g_servo_speed    = 4;    // deg advanced per ~16 ms tick (1..12)
+static float g_servo_angle    = 90.0f;
+static int   g_servo_dir      = 1;
+static bool  g_servo_run      = false;
+static int   g_servo_dwell    = 0;    // ends-snap hold, in ticks
+
+static const char* servo_roll_name(int r) {
+  switch (r) { case 0: return "Sweep 0-180"; case 1: return "Wiggle 60-120"; default: return "Ends snap"; }
+}
+
+// Emit a raw pulse width in microseconds (the primary calibration primitive).
+static void servo_write_us(int us) {
+  if (us < SERVO_US_MIN) us = SERVO_US_MIN;
+  if (us > SERVO_US_MAX) us = SERVO_US_MAX;
+  uint32_t duty = (uint32_t)((float)us * SERVO_MAXDUTY / 20000.0f + 0.5f);
+  ledc_set_duty(LEDC_LOW_SPEED_MODE, SERVO_CH, duty);
+  ledc_update_duty(LEDC_LOW_SPEED_MODE, SERVO_CH);
+}
+
+static void servo_write_angle(float a) {
+  if (a < 0) a = 0;
+  if (a > 180) a = 180;
+  servo_write_us((int)(500.0f + (a / 180.0f) * 2000.0f + 0.5f));  // 0.5..2.5 ms
+}
+
+static bool servo_attach() {
+  if (g_servo_attached) return true;
+  ledc_timer_config_t t = {};
+  t.speed_mode      = LEDC_LOW_SPEED_MODE;
+  t.duty_resolution = SERVO_RESBITS;
+  t.timer_num       = SERVO_TIMER;
+  t.freq_hz         = 50;
+  t.clk_cfg         = LEDC_AUTO_CLK;
+  if (ledc_timer_config(&t) != ESP_OK) return false;
+  ledc_channel_config_t c = {};
+  c.gpio_num   = SERVO_GPIO;
+  c.speed_mode = LEDC_LOW_SPEED_MODE;
+  c.channel    = SERVO_CH;
+  c.timer_sel  = SERVO_TIMER;
+  c.duty       = 0;
+  c.hpoint     = 0;
+  if (ledc_channel_config(&c) != ESP_OK) return false;
+  g_servo_attached = true;
+  return true;
+}
+
+static void servo_detach() {
+  if (!g_servo_attached) return;
+  ledc_stop(LEDC_LOW_SPEED_MODE, SERVO_CH, 0);   // pin low = no pulse = servo relaxes
+  g_servo_attached = false;
+}
+
+static void act_servo_cal() {
+  if (!servo_attach()) { show_msg("Servo", "LEDC init failed.\nIs G1 (GPIO1)\nin use?"); return; }
+  g_servo_screen = 0;
+  g_servo_run    = false;
+  servo_write_us(g_servo_us);
+  g_view = VIEW_SERVO;
+}
+
+static void act_servo_roll() {
+  if (!servo_attach()) { show_msg("Servo", "LEDC init failed.\nIs G1 (GPIO1)\nin use?"); return; }
+  g_servo_screen = 1;
+  g_servo_run    = false;
+  g_servo_angle  = 90.0f;
+  g_servo_dir    = 1;
+  g_servo_dwell  = 0;
+  servo_write_angle(g_servo_angle);
+  g_view = VIEW_SERVO;
+}
+
+// ---------- Grove mini-OLED (SSD1306 on G1/G2) ----------
+// Lazy: oled_begin() on enter, oled_end() on exit. Shares the Grove port with
+// Servo (both want GPIO1), so only one is plugged in at a time; both are
+// mutually exclusive tools, so entering one leaves the other torn down.
+static int      g_oled_screen = 0;    // 0 banner, 1 uptime, 2 shapes
+static uint32_t g_oled_t0     = 0;    // ms at entry (for the uptime demo)
+
+static void act_oled() {
+  if (!oled_begin()) {
+    show_msg("OLED", "No I2C screen on\nGrove G1/G2.\nSCL=G1 SDA=G2\n+ 3V3 and GND.");
+    return;
+  }
+  g_oled_screen = 0;
+  g_oled_t0 = pdTICKS_TO_MS(xTaskGetTickCount());
+  g_view = VIEW_OLED;
+}
+
+// ---------- Grove VL53L0X ToF (0x29 on G1/G2) ----------
+// Lazy: tof_begin() on enter, tof_end() on exit. Shares the Grove port with
+// Servo and OLED (one plugged in at a time). Live single-shot distance + a
+// WALL / FLOOR / CLIFF zone readout (the tiny-bot 3-zone cliff/wall trick).
+static uint16_t g_tof_mm    = 0;      // last reading
+static bool     g_tof_valid = false;
+static uint16_t g_tof_min   = 0xFFFF; // observed min/max (valid readings)
+static uint16_t g_tof_max   = 0;
+static int      g_tof_near  = 80;     // <= near  -> WALL (mm)
+static int      g_tof_far   = 400;    // >= far   -> CLIFF (mm)
+static int      g_tof_edit  = 0;      // 0 edit near, 1 edit far
+
+static void act_tof() {
+  if (!tof_begin()) {
+    show_msg("ToF", "No VL53L0X on\nGrove G1/G2.\nSCL=G1 SDA=G2\n+ 3V3 and GND.");
+    return;
+  }
+  g_tof_min = 0xFFFF; g_tof_max = 0; g_tof_valid = false; g_tof_edit = 0;
+  g_view = VIEW_TOF;
+}
+
+// ---------- Grove MPU6050 IMU (0x68 on G1/G2) ----------
+// Lazy: mpu_begin() on enter, mpu_end() on exit (sensor put to sleep). Shares
+// the Grove port with Servo/OLED/ToF (one at a time). Live accel/gyro plus a
+// pitch/roll + STILL/MOVING readout (the tiny-bot pickup/tilt preview).
+static mpu_sample_t g_mpu;
+static int          g_mpu_screen = 0;    // 0 raw accel/gyro, 1 tilt/motion
+
+static char g_mpu_msg[96];
+static void act_mpu() {
+  if (!mpu_begin()) {
+    char found[48];
+    mpu_scan(found, sizeof(found));
+    snprintf(g_mpu_msg, sizeof(g_mpu_msg),
+             "No MPU. err:%s\nI2C scan G1/G2:\n%s", mpu_err(), found);
+    show_msg("IMU", g_mpu_msg);
+    return;
+  }
+  g_mpu_screen = 0;
+  g_view = VIEW_MPU;
+}
+
+// ---------- TinyBot remote (ESP-NOW link to the XIAO C3 bot) ----------
+// Two screens share VIEW_TBOT: g_tbot_screen 0 = drive (tank wasd), 1 = trim
+// (per-wheel neutral us, saved to the bot's flash over the air).
+static int g_tbot_screen = 0;
+static int g_tbot_wheel  = 0;                         // trim: selected 0..3
+static int g_tbot_us[4]  = { 1500, 1500, 1500, 1500 };
+static int g_tbot_speed  = 60;                        // drive magnitude 10..100
+static uint32_t g_tbot_saved_at = 0;                  // ms of last SAVE (flash)
+static int      g_tbot_dir      = 0;                  // 0 stop 1 fwd 2 back 3 left 4 right
+static uint32_t g_tbot_tx_at    = 0;                  // ms of last drive tx (keepalive)
+static const char* TBOT_WN[4] = { "FL", "FR", "RL", "RR" };
+
+static void act_tbot() {
+  if (!tbot_link_begin()) {
+    show_msg("TinyBot", "ESP-NOW init failed.\nAnother radio mode\nmay be running.");
+    return;
+  }
+  g_tbot_screen = 0;
+  g_view = VIEW_TBOT;
+  g_ui_dirty = true;
+}
+
 // ---------- Menu tree ----------
 static MenuItem control_items[] = {
   { "Keyboard", KIND_ACTION, 0, act_ble_kb, 0, 0 },
   { "Mouse",    KIND_ACTION, 0, act_ble_ms, 0, 0 },
   { "Gamepad",  KIND_ACTION, 0, act_ble_gp, 0, 0 },
+  { "Reader",   KIND_ACTION, 0, act_ble_reader, 0, 0 },
 };
-static Menu control_menu = { "CONTROL", control_items, 3, 0, 0 };
+static Menu control_menu = { "CONTROL", control_items, 4, 0, 0 };
 
 static MenuItem ble_items[] = {
   { "Control",      KIND_SUBMENU, &control_menu, 0, 0, 0 },
@@ -824,8 +1023,9 @@ static MenuItem usb_control_items[] = {
   { "Keyboard", KIND_ACTION, 0, act_usb_kb, 0, 0 },
   { "Mouse",    KIND_ACTION, 0, act_usb_ms, 0, 0 },
   { "Gamepad",  KIND_ACTION, 0, act_usb_gp, 0, 0 },
+  { "Reader",   KIND_ACTION, 0, act_usb_reader, 0, 0 },
 };
-static Menu usb_control_menu = { "USB CONTROL", usb_control_items, 3, 0, 0 };
+static Menu usb_control_menu = { "USB CONTROL", usb_control_items, 4, 0, 0 };
 
 static MenuItem usb_items[] = {
   { "Control", KIND_SUBMENU, &usb_control_menu, 0, 0, 0 },
@@ -872,6 +1072,14 @@ static MenuItem ir_items[] = {
 };
 static Menu ir_menu = { "IR", ir_items, 3, 0, 0 };
 
+// Servo: dev/hardware test on Grove G1 (GPIO1). Calibrate = raw us pulse (find
+// the continuous-servo dead-stop midpoint); Roll = auto sweep demo.
+static MenuItem servo_items[] = {
+  { "Calibrate (us)", KIND_ACTION, 0, act_servo_cal,  0, 0 },
+  { "Roll / Sweep",   KIND_ACTION, 0, act_servo_roll, 0, 0 },
+};
+static Menu servo_menu = { "SERVO", servo_items, 2, 0, 0 };
+
 static MenuItem root_items[] = {
   { "BLE",      KIND_SUBMENU, &ble_menu,     0, 0, 0 },
   { "USB",      KIND_SUBMENU, &usb_menu,     0, 0, 0 },
@@ -879,9 +1087,14 @@ static MenuItem root_items[] = {
   { "WiFi",       KIND_SUBMENU, &wifi_menu,       0, 0, 0 },
   { "LocalServe", KIND_SUBMENU, &localserve_menu, 0, 0, 0 },
   { "IR",         KIND_SUBMENU, &ir_menu,         0, 0, 0 },
+  { "Servo",      KIND_SUBMENU, &servo_menu,      0, 0, 0 },
+  { "OLED",       KIND_ACTION,  0, act_oled,         0, 0 },
+  { "ToF",        KIND_ACTION,  0, act_tof,          0, 0 },
+  { "IMU",        KIND_ACTION,  0, act_mpu,          0, 0 },
+  { "TinyBot",    KIND_ACTION,  0, act_tbot,         0, 0 },
   { "Settings",   KIND_SUBMENU, &set_menu,        0, 0, 0 },
 };
-static Menu root_menu = { "NEXUS", root_items, 7, 0, 0 };
+static Menu root_menu = { "NEXUS", root_items, 12, 0, 0 };
 
 // ---------- Layout ----------
 static const int LMARGIN = 12;                // shift past a damaged left column
@@ -1314,6 +1527,14 @@ static void sync_ir() {
   static bool was = false;
   bool now = stack_has(&ir_menu);
   if (!now && was) { ir_blast_stop(); ir_manual_end(); }
+  was = now;
+}
+
+// Servo uses only LEDC; relax the servo and free the channel when leaving.
+static void sync_servo() {
+  static bool was = false;
+  bool now = stack_has(&servo_menu);
+  if (!now && was) { g_servo_run = false; servo_detach(); }
   was = now;
 }
 
@@ -2715,6 +2936,515 @@ static void tick_ir() {
   if (k == ',' || k == '`') { ir_manual_end(); g_view = VIEW_MENU; g_last = k; }
 }
 
+static const char* tbot_mood_name(int m) {
+  static const char* N[] = {
+    "neutral","happy","laugh","content","curious","surprised","excited","starstruck",
+    "angry","furious","sad","crying","sleepy","love","dizzy","wink","suspicious",
+    "scared","mischief","confused","lookup" };
+  if (m >= 0 && m < (int)(sizeof(N)/sizeof(N[0]))) return N[m];
+  return "-";
+}
+static const char* tbot_dir_name(int d) {
+  switch (d) { case 1: return "FWD"; case 2: return "BACK";
+               case 3: return "LEFT"; case 4: return "RIGHT"; default: return "stop"; }
+}
+static void draw_tbot_drive() {
+  canvas.fillSprite(C_BG);
+  draw_statusbar("TinyBot Drive");
+  canvas.setFont(&fonts::Font2);
+  canvas.setTextDatum(textdatum_t::top_left);
+  int y = LIST_Y;
+  char l[56];
+  canvas.setTextColor(g_tbot_dir ? C_AMBER : C_ACCENT, C_BG);
+  snprintf(l, sizeof(l), "%-5s spd %d", tbot_dir_name(g_tbot_dir), g_tbot_speed);
+  canvas.drawString(l, 10, y);
+
+  tbot_telem_t t;
+  if (tbot_telem_get(&t) && tbot_telem_age_ms() < 2000) {
+    canvas.setTextColor(C_TEXT, C_BG);
+    if (t.tof_mm < 0) snprintf(l, sizeof(l), "tof   --");
+    else              snprintf(l, sizeof(l), "tof   %d.%d cm", t.tof_mm / 10, t.tof_mm % 10);
+    canvas.drawString(l, 10, y + 18);
+    snprintf(l, sizeof(l), "tilt  p%d r%d", t.pitch_d, t.roll_d);
+    canvas.drawString(l, 10, y + 34);
+    canvas.setTextColor(C_ACCENT, C_BG);
+    snprintf(l, sizeof(l), "mood  %s", tbot_mood_name(t.mood));
+    canvas.drawString(l, 10, y + 50);
+  } else {
+    canvas.setTextColor(C_DIM, C_BG);
+    canvas.drawString("bot: no telemetry", 10, y + 18);
+    canvas.drawString("(drive still sends)", 10, y + 34);
+  }
+  canvas.setTextDatum(textdatum_t::bottom_left);
+  canvas.setTextColor(C_DIM, C_BG);
+  canvas.drawString("wasd hkzo g=wander f=follow ;.spd t trim ,bk", 8, H - 2);
+  canvas.pushSprite(LMARGIN, 0);
+}
+
+static void draw_tbot_trim() {
+  canvas.fillSprite(C_BG);
+  draw_statusbar("TinyBot Trim");
+  canvas.setFont(&fonts::Font2);
+  canvas.setTextDatum(textdatum_t::top_left);
+  int y = LIST_Y;
+  char l[40];
+  for (int i = 0; i < 4; i++) {
+    canvas.setTextColor(i == g_tbot_wheel ? C_ACCENT : C_TEXT, C_BG);
+    snprintf(l, sizeof(l), "%s%s  %d us",
+             i == g_tbot_wheel ? ">" : " ", TBOT_WN[i], g_tbot_us[i]);
+    canvas.drawString(l, 10, y + i * 18);
+  }
+  uint32_t now = pdTICKS_TO_MS(xTaskGetTickCount());
+  if (now - g_tbot_saved_at < 1500) {
+    canvas.setTextDatum(textdatum_t::top_right);
+    canvas.setTextColor(C_AMBER, C_BG);
+    canvas.drawString("SAVED", W - 8, LIST_Y);
+  }
+  canvas.setTextDatum(textdatum_t::bottom_left);
+  canvas.setTextColor(C_DIM, C_BG);
+  canvas.drawString("1-4 pick ;. us c ctr / SAVE t drv , bk", 8, H - 2);
+  canvas.pushSprite(LMARGIN, 0);
+}
+
+static void draw_tbot() {
+  if (g_tbot_screen == 0) draw_tbot_drive();
+  else                    draw_tbot_trim();
+}
+
+static bool tbot_held(const char* buf, int n, char lo, char up) {
+  for (int i = 0; i < n; i++) if (buf[i] == lo || buf[i] == up) return true;
+  return false;
+}
+static void tick_tbot() {
+  char cur[8]; int n = kb_scan_full(cur, 8, NULL);
+
+  // edge-detect keys newly pressed since last tick (one-shot action keys)
+  static char prev[8]; static int pn = 0;
+  char nk[8]; int nn = 0;
+  for (int i = 0; i < n; i++) {
+    bool was = false;
+    for (int j = 0; j < pn; j++) if (prev[j] == cur[i]) was = true;
+    if (!was && nn < 8) nk[nn++] = cur[i];
+  }
+  memcpy(prev, cur, n); pn = n;
+
+  if (g_tbot_screen == 0) {                 // DRIVE - hold to move
+    int s = g_tbot_speed;
+    int dir = 0;
+    if      (tbot_held(cur, n, 'w', 'W')) dir = 1;
+    else if (tbot_held(cur, n, 's', 'S')) dir = 2;
+    else if (tbot_held(cur, n, 'a', 'A')) dir = 3;
+    else if (tbot_held(cur, n, 'd', 'D')) dir = 4;
+    uint32_t now = pdTICKS_TO_MS(xTaskGetTickCount());
+    if (dir != g_tbot_dir || (dir != 0 && now - g_tbot_tx_at > 200)) {
+      switch (dir) {
+        case 1: tbot_send_drive( s,  s,  s,  s); break;
+        case 2: tbot_send_drive(-s, -s, -s, -s); break;
+        case 3: tbot_send_drive(-s,  s, -s,  s); break;  // spin left
+        case 4: tbot_send_drive( s, -s,  s, -s); break;  // spin right
+        default: tbot_send_stop(); break;
+      }
+      g_tbot_tx_at = now;
+      if (dir != g_tbot_dir) g_ui_dirty = true;
+      g_tbot_dir = dir;
+    }
+    for (int i = 0; i < nn; i++) {
+      switch (nk[i]) {
+        case ';': if (g_tbot_speed < 100) g_tbot_speed += 10; g_ui_dirty = true; break;
+        case '.': if (g_tbot_speed > 10)  g_tbot_speed -= 10; g_ui_dirty = true; break;
+        case 'h': tbot_send_emote(EMO_HAPPY);     break;
+        case 'k': tbot_send_emote(EMO_LOVE);      break;
+        case 'z': tbot_send_emote(EMO_SLEEPY);    break;
+        case 'o': tbot_send_emote(EMO_SURPRISED); break;
+        case 'n': tbot_send_emote(EMO_AUTO);      break;  // resume sensor mood
+        case 'g': tbot_send_emote(EMO_WANDER_TOGGLE); break; // toggle wander
+        case 'f': tbot_send_emote(EMO_FOLLOW_TOGGLE); break; // toggle follow
+        case 't': {
+          tbot_telem_t tt;
+          if (tbot_telem_get(&tt)) for (int w = 0; w < 4; w++) g_tbot_us[w] = tt.us[w];
+          g_tbot_screen = 1; g_tbot_dir = 0; tbot_send_stop(); g_ui_dirty = true; break;
+        }
+        case ',': case '`':
+          tbot_send_stop(); tbot_link_end(); g_view = VIEW_MENU; g_last = nk[i]; g_tbot_dir = 0; break;
+        default: break;
+      }
+    }
+  } else {                                  // TRIM - edge on every key
+    for (int i = 0; i < nn; i++) {
+      char k = nk[i];
+      switch (k) {
+        case '1': g_tbot_wheel = 0; g_ui_dirty = true; break;
+        case '2': g_tbot_wheel = 1; g_ui_dirty = true; break;
+        case '3': g_tbot_wheel = 2; g_ui_dirty = true; break;
+        case '4': g_tbot_wheel = 3; g_ui_dirty = true; break;
+        case ';':
+          g_tbot_us[g_tbot_wheel] += 10;
+          if (g_tbot_us[g_tbot_wheel] > 2500) g_tbot_us[g_tbot_wheel] = 2500;
+          tbot_send_set_us(g_tbot_wheel, g_tbot_us[g_tbot_wheel]); g_ui_dirty = true; break;
+        case '.':
+          g_tbot_us[g_tbot_wheel] -= 10;
+          if (g_tbot_us[g_tbot_wheel] < 500) g_tbot_us[g_tbot_wheel] = 500;
+          tbot_send_set_us(g_tbot_wheel, g_tbot_us[g_tbot_wheel]); g_ui_dirty = true; break;
+        case 'c':
+          g_tbot_us[g_tbot_wheel] = 1500;
+          tbot_send_set_us(g_tbot_wheel, 1500); g_ui_dirty = true; break;
+        case '/': case '\n': case '\r':
+          tbot_send_save();
+          g_tbot_saved_at = pdTICKS_TO_MS(xTaskGetTickCount()); g_ui_dirty = true; break;
+        case 't': g_tbot_screen = 0; g_ui_dirty = true; break;
+        case ',': case '`':
+          tbot_send_stop(); tbot_link_end(); g_view = VIEW_MENU; g_last = k; break;
+        default: break;
+      }
+    }
+  }
+}
+
+// Two screens share VIEW_SERVO: g_servo_screen 0 = calibrate (raw us), 1 = roll.
+static void draw_servo_cal() {
+  canvas.fillSprite(C_BG);
+  draw_statusbar("Servo Calib");
+  canvas.setFont(&fonts::Font2);
+  canvas.setTextDatum(textdatum_t::top_left);
+  int y = LIST_Y;
+  char l[48];
+  canvas.setFont(&fonts::Font4);
+  canvas.setTextColor(C_ACCENT, C_BG);
+  snprintf(l, sizeof(l), "%d us", g_servo_us);
+  canvas.drawString(l, 10, y);
+  canvas.setFont(&fonts::Font2);
+  canvas.setTextColor(C_TEXT, C_BG);
+  snprintf(l, sizeof(l), "step  %d us", g_servo_steps[g_servo_stepi]);
+  canvas.drawString(l, 10, y + 30);
+  canvas.setTextColor(C_DIM, C_BG);
+  canvas.drawString("1500=neutral  held live", 10, y + 48);
+  int bx = 10, bw = W - 20, by = y + 70, bh = 8;
+  canvas.drawRect(bx, by, bw, bh, C_DIM);
+  int fill = (int)((float)(g_servo_us - SERVO_US_MIN) / (SERVO_US_MAX - SERVO_US_MIN) * (bw - 2));
+  if (fill > 0) canvas.fillRect(bx + 1, by + 1, fill, bh - 2, C_ACCENT);
+  canvas.setTextDatum(textdatum_t::bottom_left);
+  canvas.setTextColor(C_DIM, C_BG);
+  canvas.drawString(";. us  / step  c 1500  , bk", 8, H - 2);
+  canvas.pushSprite(LMARGIN, 0);
+}
+
+static void draw_servo_roll() {
+  canvas.fillSprite(C_BG);
+  draw_statusbar("Servo Roll");
+  canvas.setFont(&fonts::Font2);
+  canvas.setTextDatum(textdatum_t::top_left);
+  int y = LIST_Y;
+  char l[48];
+  canvas.setTextColor(C_ACCENT, C_BG);
+  snprintf(l, sizeof(l), "angle  %d deg", (int)(g_servo_angle + 0.5f));
+  canvas.drawString(l, 10, y);
+  canvas.setTextColor(C_TEXT, C_BG);
+  snprintf(l, sizeof(l), "speed  %d", g_servo_speed);
+  canvas.drawString(l, 10, y + 18);
+  snprintf(l, sizeof(l), "roll   %s", servo_roll_name(g_servo_roll));
+  canvas.drawString(l, 10, y + 36);
+  canvas.setTextColor(g_servo_run ? C_AMBER : C_DIM, C_BG);
+  canvas.drawString(g_servo_run ? "RUNNING" : "stopped", 10, y + 54);
+  int bx = 10, bw = W - 20, by = y + 74, bh = 8;
+  canvas.drawRect(bx, by, bw, bh, C_DIM);
+  int fill = (int)(g_servo_angle / 180.0f * (bw - 2));
+  if (fill > 0) canvas.fillRect(bx + 1, by + 1, fill, bh - 2, C_ACCENT);
+  canvas.setTextDatum(textdatum_t::bottom_left);
+  canvas.setTextColor(C_DIM, C_BG);
+  canvas.drawString("/ run  ;. spd  r roll  c ctr  , bk", 8, H - 2);
+  canvas.pushSprite(LMARGIN, 0);
+}
+
+static void draw_servo() {
+  if (g_servo_screen == 0) draw_servo_cal();
+  else                     draw_servo_roll();
+}
+
+static void tick_servo_cal() {
+  char k = kb_poll();
+  if (!k) return;
+  int step = g_servo_steps[g_servo_stepi];
+  switch (k) {
+    case ';':
+      g_servo_us += step;
+      if (g_servo_us > SERVO_US_MAX) g_servo_us = SERVO_US_MAX;
+      servo_write_us(g_servo_us); g_ui_dirty = true; break;
+    case '.':
+      g_servo_us -= step;
+      if (g_servo_us < SERVO_US_MIN) g_servo_us = SERVO_US_MIN;
+      servo_write_us(g_servo_us); g_ui_dirty = true; break;
+    case '/': case '\n': case '\r':
+      g_servo_stepi = (g_servo_stepi + 1) % (int)(sizeof(g_servo_steps) / sizeof(g_servo_steps[0]));
+      g_ui_dirty = true; break;
+    case 'c': case 'C':
+      g_servo_us = 1500; servo_write_us(g_servo_us); g_ui_dirty = true; break;
+    case ',': case '`':
+      servo_detach(); g_view = VIEW_MENU; g_last = k; break;
+    default: break;
+  }
+}
+
+static void tick_servo_roll() {
+  if (g_servo_run) {
+    if (g_servo_roll == 2) {                    // ends-snap: jump to an end, hold
+      if (g_servo_dwell > 0) {
+        g_servo_dwell--;
+      } else {
+        g_servo_angle = (g_servo_dir > 0) ? 180.0f : 0.0f;
+        servo_write_angle(g_servo_angle);
+        g_servo_dir = -g_servo_dir;
+        g_servo_dwell = 30;                     // ~0.5 s at 16 ms/tick
+        g_ui_dirty = true;
+      }
+    } else {                                    // sweep / wiggle: continuous bounce
+      float lo = (g_servo_roll == 1) ? 60.0f : 0.0f;
+      float hi = (g_servo_roll == 1) ? 120.0f : 180.0f;
+      g_servo_angle += g_servo_dir * (float)g_servo_speed;
+      if (g_servo_angle >= hi) { g_servo_angle = hi; g_servo_dir = -1; }
+      if (g_servo_angle <= lo) { g_servo_angle = lo; g_servo_dir =  1; }
+      servo_write_angle(g_servo_angle);
+      g_ui_dirty = true;
+    }
+  }
+  char k = kb_poll();
+  if (!k) return;
+  switch (k) {
+    case '/': case '\n': case '\r':
+      g_servo_run = !g_servo_run; g_servo_dwell = 0; g_ui_dirty = true; break;
+    case ';':
+      if (g_servo_speed < 12) { g_servo_speed++; }
+      g_ui_dirty = true; break;
+    case '.':
+      if (g_servo_speed > 1) { g_servo_speed--; }
+      g_ui_dirty = true; break;
+    case 'r': case 'R':
+      g_servo_roll = (g_servo_roll + 1) % 3; g_servo_dir = 1; g_servo_dwell = 0; g_ui_dirty = true; break;
+    case 'c': case 'C':
+      g_servo_run = false; g_servo_angle = 90.0f; servo_write_angle(90.0f); g_ui_dirty = true; break;
+    case ',': case '`':
+      g_servo_run = false; servo_detach(); g_view = VIEW_MENU; g_last = k; break;
+    default: break;
+  }
+}
+
+static void tick_servo() {
+  if (g_servo_screen == 0) tick_servo_cal();
+  else                     tick_servo_roll();
+}
+
+// ---------- Grove mini-OLED view ----------
+// Composes the demo onto the external SSD1306 and mirrors a small status panel
+// on the Cardputer. '/' cycles demo screens, ',' / backtick frees I2C and exits.
+static void render_oled() {
+  oled_clear();
+  char l[40];
+  uint32_t up = (pdTICKS_TO_MS(xTaskGetTickCount()) - g_oled_t0) / 1000;
+  if (g_oled_screen == 0) {
+    oled_text2x(4, 2, "NEXUS");
+    oled_text(4, 26, "Grove mini-OLED");
+    snprintf(l, sizeof(l), "I2C addr  0x%02X", oled_addr());
+    oled_text(4, 38, l);
+    snprintf(l, sizeof(l), "battery   %d%%", g_batt_pct);
+    oled_text(4, 50, l);
+  } else if (g_oled_screen == 1) {
+    oled_text(4, 2, "UPTIME");
+    snprintf(l, sizeof(l), "%lu", (unsigned long)up);
+    oled_text2x(4, 26, l);
+    oled_text(4, 52, "seconds");
+  } else {
+    oled_rect(0, 0, oled_width(), oled_height(), true);
+    oled_text2x(18, 16, "HELLO");
+    oled_text(26, 42, "from Nexus");
+  }
+  oled_show();
+}
+
+static void draw_oled() {
+  render_oled();                 // push the demo to the external panel
+  canvas.fillSprite(C_BG);
+  draw_statusbar("OLED");
+  canvas.setFont(&fonts::Font2);
+  canvas.setTextDatum(textdatum_t::top_left);
+  int y = LIST_Y;
+  char l[48];
+  canvas.setTextColor(C_ACCENT, C_BG);
+  snprintf(l, sizeof(l), "Grove OLED  0x%02X", oled_addr());
+  canvas.drawString(l, 10, y);
+  canvas.setTextColor(C_TEXT, C_BG);
+  canvas.drawString("SCL=G1  SDA=G2", 10, y + 20);
+  const char* names[3] = { "banner", "uptime", "shapes" };
+  snprintf(l, sizeof(l), "screen  %s", names[g_oled_screen]);
+  canvas.drawString(l, 10, y + 38);
+  canvas.setTextColor(C_DIM, C_BG);
+  canvas.setTextDatum(textdatum_t::bottom_left);
+  canvas.drawString("/ next screen   , exit", 8, H - 2);
+  canvas.pushSprite(LMARGIN, 0);
+}
+
+static void tick_oled() {
+  char k = kb_poll();
+  if (!k) return;
+  switch (k) {
+    case '/': case '\n': case '\r':
+      g_oled_screen = (g_oled_screen + 1) % 3; g_ui_dirty = true; break;
+    case ',': case '`':
+      oled_end(); g_view = VIEW_MENU; g_last = k; break;
+    default: break;
+  }
+}
+
+// ---------- Grove VL53L0X ToF view ----------
+// Live single-shot distance on the Cardputer screen + a WALL/FLOOR/CLIFF zone
+// readout. ; / . adjust the selected threshold, / switches near<->far,
+// c resets min/max, , / backtick frees I2C and exits.
+static const char* tof_zone(uint16_t mm, bool valid) {
+  if (!valid)             return "----";
+  if (mm <= g_tof_near)   return "WALL";
+  if (mm >= g_tof_far)    return "CLIFF";
+  return "FLOOR";
+}
+
+static void draw_tof() {
+  canvas.fillSprite(C_BG);
+  draw_statusbar("ToF");
+  canvas.setFont(&fonts::Font2);
+  canvas.setTextDatum(textdatum_t::top_left);
+  int y = LIST_Y;
+  char l[48];
+
+  canvas.setTextColor(C_ACCENT, C_BG);
+  snprintf(l, sizeof(l), "VL53L0X  0x%02X", tof_addr());
+  canvas.drawString(l, 10, y);
+
+  // big distance number
+  canvas.setFont(&fonts::Font4);
+  canvas.setTextColor(C_TEXT, C_BG);
+  if (g_tof_valid) snprintf(l, sizeof(l), "%u mm", g_tof_mm);
+  else             snprintf(l, sizeof(l), "-- mm");
+  canvas.drawString(l, 10, y + 20);
+
+  // zone label
+  const char* z = tof_zone(g_tof_mm, g_tof_valid);
+  uint16_t zc = (z[0] == 'W') ? C_AMBER : (z[0] == 'C') ? C_RED : C_ACCENT;
+  canvas.setTextColor(zc, C_BG);
+  canvas.drawString(z, 150, y + 20);
+
+  canvas.setFont(&fonts::Font2);
+  canvas.setTextColor(C_DIM, C_BG);
+  if (g_tof_max >= g_tof_min)
+    snprintf(l, sizeof(l), "min %u  max %u", g_tof_min, g_tof_max);
+  else
+    snprintf(l, sizeof(l), "min --  max --");
+  canvas.drawString(l, 10, y + 50);
+
+  // thresholds (selected one in accent)
+  canvas.setTextColor(g_tof_edit == 0 ? C_ACCENT : C_DIM, C_BG);
+  snprintf(l, sizeof(l), "near %d", g_tof_near);
+  canvas.drawString(l, 10, y + 70);
+  canvas.setTextColor(g_tof_edit == 1 ? C_ACCENT : C_DIM, C_BG);
+  snprintf(l, sizeof(l), "far %d", g_tof_far);
+  canvas.drawString(l, 120, y + 70);
+
+  canvas.setTextDatum(textdatum_t::bottom_left);
+  canvas.setTextColor(C_DIM, C_BG);
+  canvas.drawString(";/. set  / pick  c zero  , exit", 8, H - 2);
+  canvas.pushSprite(LMARGIN, 0);
+}
+
+static void tick_tof() {
+  bool valid;
+  uint16_t mm = tof_read_mm(&valid);
+  if (valid != g_tof_valid || (valid && mm != g_tof_mm)) g_ui_dirty = true;
+  g_tof_mm = mm; g_tof_valid = valid;
+  if (valid) {
+    if (mm < g_tof_min) g_tof_min = mm;
+    if (mm > g_tof_max) g_tof_max = mm;
+  }
+  char k = kb_poll();
+  if (!k) return;
+  int* sel = (g_tof_edit == 0) ? &g_tof_near : &g_tof_far;
+  switch (k) {
+    case ';': *sel += 10; if (*sel > 4000) *sel = 4000; g_ui_dirty = true; break;
+    case '.': *sel -= 10; if (*sel < 0)    *sel = 0;    g_ui_dirty = true; break;
+    case '/': case '\n': case '\r':
+      g_tof_edit ^= 1; g_ui_dirty = true; break;
+    case 'c': case 'C':
+      g_tof_min = 0xFFFF; g_tof_max = 0; g_ui_dirty = true; break;
+    case ',': case '`':
+      tof_end(); g_view = VIEW_MENU; g_last = k; break;
+    default: break;
+  }
+}
+
+// ---------- Grove MPU6050 IMU view ----------
+// / cycles raw<->tilt, , / backtick sleeps the sensor and frees I2C.
+static void draw_mpu() {
+  canvas.fillSprite(C_BG);
+  draw_statusbar("IMU");
+  canvas.setFont(&fonts::Font2);
+  canvas.setTextDatum(textdatum_t::top_left);
+  int y = LIST_Y;
+  char l[48];
+
+  canvas.setTextColor(C_ACCENT, C_BG);
+  snprintf(l, sizeof(l), "MPU6050 0x%02X  id %02X", mpu_addr(), mpu_whoami());
+  canvas.drawString(l, 10, y);
+
+  if (g_mpu_screen == 0) {
+    canvas.setTextColor(C_DIM, C_BG);
+    canvas.drawString("accel g", 10, y + 20);
+    canvas.setTextColor(C_TEXT, C_BG);
+    snprintf(l, sizeof(l), "%+.2f %+.2f %+.2f", g_mpu.ax, g_mpu.ay, g_mpu.az);
+    canvas.drawString(l, 10, y + 36);
+    canvas.setTextColor(C_DIM, C_BG);
+    canvas.drawString("gyro deg/s", 10, y + 56);
+    canvas.setTextColor(C_TEXT, C_BG);
+    snprintf(l, sizeof(l), "%+.0f %+.0f %+.0f", g_mpu.gx, g_mpu.gy, g_mpu.gz);
+    canvas.drawString(l, 10, y + 72);
+    canvas.setTextColor(C_DIM, C_BG);
+    snprintf(l, sizeof(l), "temp %.1f C", g_mpu.temp_c);
+    canvas.drawString(l, 10, y + 92);
+  } else {
+    float amag  = sqrtf(g_mpu.ax*g_mpu.ax + g_mpu.ay*g_mpu.ay + g_mpu.az*g_mpu.az);
+    float pitch = atan2f(g_mpu.ax, sqrtf(g_mpu.ay*g_mpu.ay + g_mpu.az*g_mpu.az)) * 57.2958f;
+    float roll  = atan2f(g_mpu.ay, g_mpu.az) * 57.2958f;
+    float gmag  = sqrtf(g_mpu.gx*g_mpu.gx + g_mpu.gy*g_mpu.gy + g_mpu.gz*g_mpu.gz);
+    canvas.setFont(&fonts::Font4);
+    canvas.setTextColor(C_TEXT, C_BG);
+    snprintf(l, sizeof(l), "P%+.0f  R%+.0f", pitch, roll);
+    canvas.drawString(l, 10, y + 20);
+    canvas.setFont(&fonts::Font2);
+    const char* st; uint16_t sc;
+    if (amag > 1.4f || amag < 0.6f) { st = "MOVING";   sc = C_AMBER; }
+    else if (gmag > 80.0f)          { st = "ROTATING"; sc = C_AMBER; }
+    else                            { st = "STILL";    sc = C_ACCENT; }
+    canvas.setTextColor(sc, C_BG);
+    canvas.drawString(st, 10, y + 54);
+    canvas.setTextColor(C_DIM, C_BG);
+    snprintf(l, sizeof(l), "|a| %.2fg  |g| %.0f", amag, gmag);
+    canvas.drawString(l, 10, y + 78);
+  }
+
+  canvas.setTextDatum(textdatum_t::bottom_left);
+  canvas.setTextColor(C_DIM, C_BG);
+  canvas.drawString("/ screen   , exit", 8, H - 2);
+  canvas.pushSprite(LMARGIN, 0);
+}
+
+static void tick_mpu() {
+  if (mpu_read(&g_mpu)) g_ui_dirty = true;   // live meter: redraw each sample
+  char k = kb_poll();
+  if (!k) return;
+  switch (k) {
+    case '/': case '\n': case '\r':
+      g_mpu_screen ^= 1; g_ui_dirty = true; break;
+    case ',': case '`':
+      mpu_end(); g_view = VIEW_MENU; g_last = k; break;
+    default: break;
+  }
+}
+
+
 static void draw_karma() {
   canvas.fillSprite(C_BG);
   draw_statusbar("Karma ON");
@@ -2938,6 +3668,115 @@ static void tick_captive() {
 }
 
 // ---------- Main ----------
+// ---------- Reader view (auto-scroll / page remote) ----------
+// One "step" advances the read: WHEEL mode nudges the host scroll wheel
+// (wheel -1 = page down), KEY mode taps Down arrow. Back steps reverse it.
+static void reader_step(bool forward) {
+  if (!hid_connected()) return;
+  if (g_rd_mode == 0) {
+    hid_mouse(0, 0, 0, forward ? -1 : 1);   // wheel: -1 reads downward
+  } else {
+    uint8_t keys[6] = {0};
+    keys[0] = forward ? 0x51 : 0x52;        // 0x51 Down arrow, 0x52 Up arrow
+    hid_key(0, keys);
+    g_rd_key_held = true;                    // released next tick for a clean tap
+  }
+}
+
+static void tick_reader() {
+  char h[8];
+  int n = kb_scan_full(h, 8, NULL);
+
+  // release a KEY-mode arrow pressed on the previous tick (clean key taps)
+  if (g_rd_key_held) { uint8_t z[6] = {0}; hid_key(0, z); g_rd_key_held = false; }
+
+  if (exit_pressed(h, n)) { g_rd_auto = false; leave_screen(); return; }
+
+  // space edge: toggle hands-free auto-scroll
+  static bool sp_prev = false;
+  bool sp = held_has(h, n, ' ');
+  if (sp && !sp_prev) { g_rd_auto = !g_rd_auto; g_rd_acc = 0; g_ui_dirty = true; }
+  sp_prev = sp;
+
+  // m edge: WHEEL <-> KEY output mode
+  static bool m_prev = false;
+  bool mk = held_has(h, n, 'm');
+  if (mk && !m_prev) { g_rd_mode ^= 1; g_ui_dirty = true; }
+  m_prev = mk;
+
+  // [ ] edges: speed down / up
+  static bool lb_prev = false, rb_prev = false;
+  bool lb = held_has(h, n, '[');
+  if (lb && !lb_prev && g_rd_speed_i > 0) { g_rd_speed_i--; g_ui_dirty = true; }
+  lb_prev = lb;
+  bool rb = held_has(h, n, ']');
+  if (rb && !rb_prev && g_rd_speed_i < 7) { g_rd_speed_i++; g_ui_dirty = true; }
+  rb_prev = rb;
+
+  // manual hold: ; up/back, . down/forward. Instant notch on press for a
+  // snappy feel, then evenly paced. Manual overrides auto while held.
+  static bool fwd_prev = false, back_prev = false;
+  bool fwd_hold  = held_has(h, n, '.');
+  bool back_hold = held_has(h, n, ';');
+  float rate = RD_RATE[g_rd_speed_i];
+
+  if (fwd_hold || back_hold) {
+    bool forward = fwd_hold;                      // forward wins if both held
+    bool edge = forward ? (!fwd_prev) : (!back_prev);
+    if (edge) { reader_step(forward); g_rd_acc = 0; }   // instant first notch
+    else {
+      g_rd_acc += rate;
+      if (g_rd_acc >= 1.0f) { reader_step(forward); g_rd_acc -= 1.0f; }
+    }
+  } else if (g_rd_auto) {
+    g_rd_acc += rate;
+    if (g_rd_acc >= 1.0f) {
+      reader_step(true);
+      if (g_rd_mode == 0) g_rd_acc -= 1.0f;       // wheel keeps the remainder
+      else                g_rd_acc  = 0;          // key = one clean tap
+    }
+  } else {
+    g_rd_acc = 0;
+  }
+  fwd_prev = fwd_hold;
+  back_prev = back_hold;
+}
+
+static void draw_reader() {
+  canvas.fillSprite(C_BG);
+  char t[24]; snprintf(t, sizeof(t), "%s READER", xport_name());
+  draw_statusbar(t);
+  draw_conn_chip();
+  canvas.setFont(&fonts::Font2);
+
+  int y = LIST_Y + 20;
+  canvas.setTextDatum(textdatum_t::top_left);
+  canvas.setTextColor(C_DIM, C_BG);
+  char l1[24]; snprintf(l1, sizeof(l1), "MODE %s", g_rd_mode ? "KEY" : "WHEEL");
+  canvas.drawString(l1, 10, y);
+  canvas.setTextDatum(textdatum_t::top_right);
+  canvas.setTextColor(C_ACCENT, C_BG);
+  char sb[16]; snprintf(sb, sizeof(sb), "SPD %s", RD_SPDNAME[g_rd_speed_i]);
+  canvas.drawString(sb, W - 10, y);
+
+  int py = y + 24;
+  bool on = g_rd_auto;
+  canvas.fillRoundRect(10, py, W - 20, 26, 6, on ? C_ACCENT : C_SELBG);
+  canvas.setTextDatum(textdatum_t::middle_center);
+  canvas.setTextColor(on ? C_BG : C_DIM, on ? C_ACCENT : C_SELBG);
+  canvas.drawString(on ? "AUTO-SCROLL ON" : "paused", W / 2, py + 13);
+
+  canvas.setTextDatum(textdatum_t::top_left);
+  canvas.setTextColor(C_DIM, C_BG);
+  canvas.drawString("SPACE auto   ; up   . down", 10, py + 34);
+  canvas.drawString("[ ] speed    m mode", 10, py + 50);
+
+  canvas.setTextColor(C_DIM, C_BG);
+  canvas.setTextDatum(textdatum_t::bottom_left);
+  canvas.drawString("` exit", 10, H - 4);
+  canvas.pushSprite(LMARGIN, 0);
+}
+
 extern "C" void app_main(void) {
   esp_err_t e = nvs_flash_init();
   if (e == ESP_ERR_NVS_NO_FREE_PAGES || e == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -3015,7 +3854,9 @@ extern "C" void app_main(void) {
          drawing_view == VIEW_SNIFF || drawing_view == VIEW_WIFISTAT ||
          drawing_view == VIEW_DEAUTH || drawing_view == VIEW_STAPICK ||
          drawing_view == VIEW_BLESPAM || drawing_view == VIEW_BEACON ||
-         drawing_view == VIEW_KARMA || drawing_view == VIEW_IR) &&
+         drawing_view == VIEW_KARMA || drawing_view == VIEW_IR ||
+         drawing_view == VIEW_OLED || drawing_view == VIEW_TOF ||
+         drawing_view == VIEW_MPU || drawing_view == VIEW_TBOT) &&
         now - last_dynamic_draw >= pdMS_TO_TICKS(1000)) redraw = true;
     switch (g_view) {
       case VIEW_MENU: {
@@ -3038,6 +3879,7 @@ extern "C" void app_main(void) {
           sync_wifi();
           sync_localserve();
           sync_ir();
+          sync_servo();
         }
         if (g_anim_menu && (g_anim_menu != cur() || g_view != VIEW_MENU || !g_anim_on))
           g_anim_menu = NULL;
@@ -3079,6 +3921,12 @@ extern "C" void app_main(void) {
       case VIEW_BEACON: tick_beacon(); if (g_view == VIEW_BEACON && (redraw || g_ui_dirty)) draw_beacon(); break;
       case VIEW_KARMA: tick_karma(); if (g_view == VIEW_KARMA && (redraw || g_ui_dirty)) draw_karma(); break;
       case VIEW_IR: tick_ir(); if (g_view == VIEW_IR && (redraw || g_ui_dirty)) draw_ir(); break;
+      case VIEW_SERVO: tick_servo(); if (g_view == VIEW_SERVO && (redraw || g_ui_dirty)) draw_servo(); break;
+      case VIEW_OLED: tick_oled(); if (g_view == VIEW_OLED && (redraw || g_ui_dirty)) draw_oled(); break;
+      case VIEW_TOF: tick_tof(); if (g_view == VIEW_TOF && (redraw || g_ui_dirty)) draw_tof(); break;
+      case VIEW_MPU: tick_mpu(); if (g_view == VIEW_MPU && (redraw || g_ui_dirty)) draw_mpu(); break;
+      case VIEW_TBOT: tick_tbot(); if (g_view == VIEW_TBOT && (redraw || g_ui_dirty)) draw_tbot(); break;
+      case VIEW_READER: tick_reader(); if (g_view == VIEW_READER && (redraw || g_ui_dirty)) draw_reader(); break;
       default: break;
     }
     if (redraw || g_ui_dirty) last_dynamic_draw = now;

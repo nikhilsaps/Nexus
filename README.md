@@ -26,6 +26,7 @@ lwIP** for networking.
 | **BLE HID**   | Keyboard / mouse / gamepad over Bluetooth LE, with on-screen pairing PIN and bond management. |
 | **USB HID**   | The same three controllers over a native USB-C cable (no pairing). |
 | **Ducky**     | Runs DuckyScript payloads from the SD card over either BLE or USB. |
+| **Reader**    | Hands-free comic / webtoon reader - auto-scrolls the host page over BLE or USB HID, adjustable speed, wheel or arrow-key mode. |
 | **Storage**   | Browse / create / rename / delete files and folders on a microSD card. |
 | **Wi-Fi**     | Scan networks, join one and verify real internet, run a hotspot, host a captive / Evil-Twin portal (with optional login capture), or passively sniff nearby probes/clients. Plus a live signal meter and NTP clock sync. |
 | **RF attacks** | Wi-Fi **deauth** (broadcast or per-client, with associated-station discovery), **beacon** SSID spam, a **Karma** probe-response lure, and **BLE pairing-prompt spam** (Apple / Microsoft / Google). Own-gear / lab testing only. |
@@ -106,6 +107,7 @@ Bluetooth, the other a native USB cable.
 - **Mouse** - `;./,//` move the cursor; `s` cycles SLOW / MED / FAST; `space`
   left-click, `m` right, `n` middle; `k`/`j` scroll. Live L/R/M + scroll hints.
 - **Gamepad** - 2 analog axes + 8 buttons with a live on-screen button grid.
+- **Reader** - hands-free reader for comics / webtoons. `space` toggles **smooth** auto-scroll (paced every frame, not jumpy); `[` / `]` set speed (8 steps); `;` scrolls up and `.` scrolls down manually (instant on press, keeps going while held); `m` switches between WHEEL (mouse-wheel) and KEY (Down/Up arrow) scroll modes; `` ` `` exits.
 
 BLE is **off at boot**, powers on only inside `BLE > Control`, and shows a fixed
 pairing **PIN** on screen while advertising. `BLE > Forget Bonds` clears stored
