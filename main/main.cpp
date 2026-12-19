@@ -236,6 +236,7 @@ static void apply_power() {
 static int  g_temp_c   = 0;       // last die temperature, Celsius
 static bool g_temp_on  = true;    // show temp in the status bar
 static int  g_temp_sec = 5;       // sample interval, seconds
+static int  g_blank_sec = 0;      // Reader auto-blank after N s idle; 0 = off
 static temperature_sensor_handle_t g_tsens = NULL;
 // --- diagnostics (shown on Settings > Temp Debug) ---
 static esp_err_t g_t_ie = ESP_FAIL;   // install result
@@ -422,6 +423,9 @@ static void nvs_load() {
     uint8_t ts = 5;
     if (nvs_get_u8(h, "tempsec", &ts) == ESP_OK &&
         (ts == 2 || ts == 5 || ts == 10 || ts == 30 || ts == 60)) g_temp_sec = ts;
+    uint16_t bs = 0;
+    if (nvs_get_u16(h, "blanksec", &bs) == ESP_OK &&
+        (bs == 0 || bs == 30 || bs == 60 || bs == 120 || bs == 300)) g_blank_sec = bs;
     nvs_close(h);
   }
   apply_log();
@@ -434,6 +438,7 @@ static void nvs_save() {
     nvs_set_u8(h, "pmsave", g_power_save ? 1 : 0);
     nvs_set_u8(h, "tempon", g_temp_on ? 1 : 0);
     nvs_set_u8(h, "tempsec", (uint8_t)g_temp_sec);
+    nvs_set_u16(h, "blanksec", (uint16_t)g_blank_sec);
     nvs_commit(h);
     nvs_close(h);
   }
@@ -521,6 +526,15 @@ static void act_temp_rate() {
   g_temp_sec = steps[i];
   nvs_save();
 }
+static void act_screen_off() {
+  static const int steps[] = { 0, 30, 60, 120, 300 };
+  int n = sizeof(steps) / sizeof(steps[0]);
+  int i = 0; for (; i < n; i++) if (steps[i] == g_blank_sec) break;
+  if (i >= n) i = 0;
+  i = (i + 1 >= n) ? 0 : i + 1;
+  g_blank_sec = steps[i];
+  nvs_save();
+}
 
 // ---------- Actions ----------
 // ---------- Reader (auto-scroll remote for comics/webtoons) ----------
@@ -536,6 +550,12 @@ static bool g_rd_key_held = false;  // a KEY-mode arrow is down, release next ti
 // notches per 16ms tick (~62.5Hz): spread evenly => smooth. idx3 ~= 12/s.
 static const float RD_RATE[8]    = { 0.04f, 0.08f, 0.13f, 0.20f, 0.30f, 0.45f, 0.65f, 1.00f };
 static const char* RD_SPDNAME[8] = { "1","2","3","4","5","6","7","8" };
+// Reader battery-saver: blank the backlight + panel while hands-free scrolling
+// keeps running over BLE/USB. Pure power change -- the 16 ms scroll tick and all
+// scroll logic are untouched, so scrolling is identical whether lit or dark.
+static bool     g_rd_blank    = false;  // display currently blanked
+static uint8_t  g_brightness  = 160;    // active backlight level (restore on wake)
+static uint32_t g_rd_last_act = 0;      // tick of last Reader keypress (idle timer)
 
 static void show_msg(const char* t, const char* b) { g_msg_title = t; g_msg_body = b; g_view = VIEW_MSG; g_ui_dirty = true; }
 static void act_ble_kb()  { g_xport = XPORT_BLE; reset_screen(); g_view = VIEW_KB; }
@@ -544,8 +564,8 @@ static void act_ble_gp()  { g_xport = XPORT_BLE; reset_screen(); g_view = VIEW_P
 static void act_usb_kb()  { g_xport = XPORT_USB; reset_screen(); g_view = VIEW_KB; }
 static void act_usb_ms()  { g_xport = XPORT_USB; reset_screen(); g_view = VIEW_MOUSE; }
 static void act_usb_gp()  { g_xport = XPORT_USB; reset_screen(); g_view = VIEW_PAD; }
-static void act_ble_reader() { g_xport = XPORT_BLE; reset_screen(); g_rd_auto = false; g_rd_key_held = false; g_view = VIEW_READER; g_ui_dirty = true; }
-static void act_usb_reader() { g_xport = XPORT_USB; reset_screen(); g_rd_auto = false; g_rd_key_held = false; g_view = VIEW_READER; g_ui_dirty = true; }
+static void act_ble_reader() { g_xport = XPORT_BLE; reset_screen(); g_rd_auto = false; g_rd_key_held = false; g_rd_blank = false; g_rd_last_act = xTaskGetTickCount(); g_view = VIEW_READER; g_ui_dirty = true; }
+static void act_usb_reader() { g_xport = XPORT_USB; reset_screen(); g_rd_auto = false; g_rd_key_held = false; g_rd_blank = false; g_rd_last_act = xTaskGetTickCount(); g_view = VIEW_READER; g_ui_dirty = true; }
 
 static void duck_open(Xport xp);   // defined below (mount SD + start radio + list /duck)
 static void act_ble_duck() { duck_open(XPORT_BLE); }
@@ -1013,10 +1033,11 @@ static MenuItem set_items[] = {
   { "Temp Debug",KIND_ACTION, 0, act_temp_debug, 0, 0 },
   { "Memory",    KIND_ACTION, 0, act_memory_info, 0, 0 },
   { "Power Save",KIND_TOGGLE, 0, 0, &g_power_save, on_power_toggle },
+  { "Screen Off",KIND_CYCLE,  0, act_screen_off, 0, 0, &g_blank_sec },
   { "Forget WiFi",KIND_ACTION, 0, act_forget_wifi, 0, 0 },
   { "About",     KIND_ACTION, 0, act_about, 0, 0 },
 };
-static Menu set_menu = { "SETTINGS", set_items, 9, 0, 0 };
+static Menu set_menu = { "SETTINGS", set_items, 10, 0, 0 };
 
 // USB mirrors BLE: USB > Control > Keyboard / Mouse / Gamepad (native USB HID).
 static MenuItem usb_control_items[] = {
@@ -1211,7 +1232,10 @@ static void draw_menu(Menu* m, float accent_y) {
     if (it->kind == KIND_TOGGLE) {
       snprintf(buf, sizeof(buf), "%s: %s", it->label, (*it->flag) ? "ON" : "OFF");
     } else if (it->kind == KIND_CYCLE) {
-      snprintf(buf, sizeof(buf), "%s: %ds", it->label, it->ival ? *it->ival : 0);
+      int cv = it->ival ? *it->ival : 0;
+      if (cv == 0)        snprintf(buf, sizeof(buf), "%s: Off", it->label);
+      else if (cv >= 120) snprintf(buf, sizeof(buf), "%s: %dm", it->label, cv / 60);
+      else                snprintf(buf, sizeof(buf), "%s: %ds", it->label, cv);
     } else {
       snprintf(buf, sizeof(buf), "%s", it->label);
     }
@@ -3683,14 +3707,40 @@ static void reader_step(bool forward) {
   }
 }
 
+static void reader_wake() {
+  if (!g_rd_blank) return;
+  g_rd_blank = false;
+  display.wakeup();
+  display.setBrightness(g_brightness);
+  g_ui_dirty = true;   // force a full redraw on the next loop
+}
+static void reader_blank() {
+  if (g_rd_blank) return;
+  g_rd_blank = true;
+  display.setBrightness(0);
+  display.sleep();
+}
 static void tick_reader() {
   char h[8];
   int n = kb_scan_full(h, 8, NULL);
+  uint32_t now = xTaskGetTickCount();
+
+  // Any keypress wakes a blanked screen and is otherwise swallowed, so the
+  // waking press does not also toggle scroll / change speed. Refreshes the
+  // idle timer. Auto-scroll keeps running below while the screen stays dark.
+  if (n > 0) g_rd_last_act = now;
+  if (g_rd_blank && n > 0) { reader_wake(); return; }
 
   // release a KEY-mode arrow pressed on the previous tick (clean key taps)
   if (g_rd_key_held) { uint8_t z[6] = {0}; hid_key(0, z); g_rd_key_held = false; }
 
-  if (exit_pressed(h, n)) { g_rd_auto = false; leave_screen(); return; }
+  if (exit_pressed(h, n)) { g_rd_auto = false; reader_wake(); leave_screen(); return; }
+
+  // b edge: toggle the screen blank (battery saver); scrolling is unaffected
+  static bool b_prev = false;
+  bool bk = held_has(h, n, 'b');
+  if (bk && !b_prev) { if (g_rd_blank) reader_wake(); else reader_blank(); }
+  b_prev = bk;
 
   // space edge: toggle hands-free auto-scroll
   static bool sp_prev = false;
@@ -3740,9 +3790,17 @@ static void tick_reader() {
   }
   fwd_prev = fwd_hold;
   back_prev = back_hold;
+
+  // auto-blank after idle: kills the backlight to save battery; hands-free
+  // scrolling continues in the dark. Any key (handled above) wakes it.
+  if (!g_rd_blank && g_blank_sec > 0 &&
+      (now - g_rd_last_act) >= pdMS_TO_TICKS((uint32_t)g_blank_sec * 1000)) {
+    reader_blank();
+  }
 }
 
 static void draw_reader() {
+  if (g_rd_blank) return;   // screen is off; skip the SPI push entirely
   canvas.fillSprite(C_BG);
   char t[24]; snprintf(t, sizeof(t), "%s READER", xport_name());
   draw_statusbar(t);
@@ -3769,7 +3827,7 @@ static void draw_reader() {
   canvas.setTextDatum(textdatum_t::top_left);
   canvas.setTextColor(C_DIM, C_BG);
   canvas.drawString("SPACE auto   ; up   . down", 10, py + 34);
-  canvas.drawString("[ ] speed    m mode", 10, py + 50);
+  canvas.drawString("[ ] speed  m mode  b dark", 10, py + 50);
 
   canvas.setTextColor(C_DIM, C_BG);
   canvas.setTextDatum(textdatum_t::bottom_left);
@@ -3786,7 +3844,7 @@ extern "C" void app_main(void) {
 
   display.begin();
   display.setRotation(1);
-  display.setBrightness(160);
+  display.setBrightness(g_brightness);
   display.fillScreen(0);  // black out the physical strip left of the sprite (x<LMARGIN)
   init_palette();
   canvas.setColorDepth(8);     // 8bpp/rgb332: ~32KB sprite vs 65KB at 16bpp (no images on UI)
