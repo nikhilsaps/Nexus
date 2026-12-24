@@ -39,8 +39,21 @@ jobs:
       - name: Build firmware
         shell: bash
         run: |
+          set -o pipefail
           . "$IDF_PATH/export.sh"
-          idf.py build
+          idf.py build 2>&1 | tee /tmp/build_full.log
+
+      - name: Publish build log on failure
+        if: failure()
+        shell: bash
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          cp /tmp/build_full.log cilog.txt || echo "no log captured" > cilog.txt
+          git config user.email ci@local
+          git config user.name nexus-ci
+          git add -f cilog.txt
+          git commit -m "CI build log run ${GITHUB_RUN_ID}" || true
+          git push -f origin HEAD:ci-logs
 
       - name: Merge factory bin (flashable at 0x0)
         shell: bash
