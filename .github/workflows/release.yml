@@ -1,0 +1,74 @@
+name: Build & Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:v5.4
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        shell: bash
+        run: echo "version=${GITHUB_REF_NAME:-dev}" >> "$GITHUB_OUTPUT"
+
+      - name: Build firmware
+        shell: bash
+        run: |
+          . "$IDF_PATH/export.sh"
+          idf.py build
+
+      - name: Merge factory bin (flashable at 0x0)
+        shell: bash
+        run: |
+          . "$IDF_PATH/export.sh"
+          cd build
+          esptool.py --chip esp32s3 merge_bin -o "../nexus-${{ steps.ver.outputs.version }}.bin" "@flash_args"
+
+      - name: Stage web flasher
+        shell: bash
+        run: |
+          mkdir -p site
+          cp web/index.html site/index.html
+          sed "s/__VERSION__/${{ steps.ver.outputs.version }}/g" web/manifest.json > site/manifest.json
+          cp "nexus-${{ steps.ver.outputs.version }}.bin" site/nexus.bin
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: nexus-${{ steps.ver.outputs.version }}.bin
+          generate_release_notes: true
+
+  deploy-pages:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - name: Deploy web flasher to GitHub Pages
+        id: deploy
+        uses: actions/deploy-pages@v4
